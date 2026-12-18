@@ -1,0 +1,447 @@
+diff --git a/verl/experimental/agent_loop/single_turn_agent_loop.py b/verl/experimental/agent_loop/single_turn_agent_loop.py
+index dda94de5..f31fc631 100644
+--- a/verl/experimental/agent_loop/single_turn_agent_loop.py
++++ b/verl/experimental/agent_loop/single_turn_agent_loop.py
+@@ -64,16 +64,30 @@ class SingleTurnAgentLoop(AgentLoopBase):
+         metrics = {}
+         with simple_timer("generate_sequences", metrics):
+             request_id = f"det-{priority}" if getattr(self.rollout_config, "full_determinism", False) else uuid4().hex
+-            output: TokenOutput = await self.server_manager.generate(
+-                request_id=request_id,
+-                prompt_ids=prompt_ids,
+-                sampling_params=sampling_params,
+-                image_data=images,
+-                audio_data=audios,
+-                video_data=videos,
+-                mm_processor_kwargs=mm_processor_kwargs,
+-                priority=priority,
+-            )
++            import asyncio as _aio
++            import os as _os
++
++            _timeout = float(_os.environ.get("ROLLOUT_REQ_TIMEOUT", "600"))
++            try:
++                output: TokenOutput = await _aio.wait_for(
++                    self.server_manager.generate(
++                        request_id=request_id,
++                        prompt_ids=prompt_ids,
++                        sampling_params=sampling_params,
++                        image_data=images,
++                        audio_data=audios,
++                        video_data=videos,
++                        mm_processor_kwargs=mm_processor_kwargs,
++                        priority=priority,
++                    ),
++                    timeout=_timeout,
++                )
++            except (_aio.TimeoutError, TimeoutError):
++                # Drop a straggling request (empty response) instead of blocking the batch.
++                print(f"[rollout] request {request_id} timed out after {_timeout}s; returning empty response", flush=True)
++                from verl.workers.rollout.replica import TokenOutput as _TokenOutput
++
++                output = _TokenOutput(token_ids=[], log_probs=None)
+         if metrics.get("num_preempted") is None:
+             metrics["num_preempted"] = output.num_preempted if output.num_preempted is not None else -1
+ 
+diff --git a/verl/experimental/reward_loop/reward_manager/__init__.py b/verl/experimental/reward_loop/reward_manager/__init__.py
+index f72b8c89..9945673c 100644
+--- a/verl/experimental/reward_loop/reward_manager/__init__.py
++++ b/verl/experimental/reward_loop/reward_manager/__init__.py
+@@ -18,6 +18,7 @@ from .gdpo import GDPORewardManager
+ from .naive import NaiveRewardManager
+ from .limited import RateLimitedRewardManager
+ from .remote import RemoteRewardManager
++from .rubric_judge import RubricJudgeRewardManager
+ 
+ __all__ = [
+     "DAPORewardManager",
+@@ -25,6 +26,7 @@ __all__ = [
+     "NaiveRewardManager",
+     "RateLimitedRewardManager",
+     "RemoteRewardManager",
++    "RubricJudgeRewardManager",
+     "register",
+     "get_reward_manager_cls",
+ ]
+diff --git a/verl/experimental/reward_loop/reward_manager/rubric_judge.py b/verl/experimental/reward_loop/reward_manager/rubric_judge.py
+new file mode 100644
+index 00000000..85d8bd6f
+--- /dev/null
++++ b/verl/experimental/reward_loop/reward_manager/rubric_judge.py
+@@ -0,0 +1,71 @@
++# Rubric LLM-judge reward manager (Heat-GRPO).
++#
++# Every rubric criterion of a prompt is graded by an LLM judge (see heat_grpo/rubric_judge.py,
++# loaded from env RUBRIC_JUDGE_MODULE). The manager returns
++#   reward_score       binary rubric score sum(c_l * 1[p_l > 0.5]) / sum(max(c_l, 0)), used by GRPO
++#                      and reported as the validation metric;
++#   reward_extra_info  per-rubric utilities, a padding mask and the rubric weights, used by the
++#                      rubric advantage estimators in core_algos.py.
++# Rubrics are padded to RUBRIC_MAX (default 16) columns; rubrics beyond that are ignored.
++import importlib.util
++import os
++
++import numpy as np
++
++from verl import DataProto
++from verl.experimental.reward_loop.reward_manager import register
++from verl.experimental.reward_loop.reward_manager.base import RewardManagerBase
++
++RUBRIC_MAX = int(os.environ.get("RUBRIC_MAX", "16"))
++
++_JUDGE = None
++
++
++def _judge():
++    """Load heat_grpo/rubric_judge.py (env RUBRIC_JUDGE_MODULE) on first use."""
++    global _JUDGE
++    if _JUDGE is None:
++        spec = importlib.util.spec_from_file_location("heat_rubric_judge", os.environ["RUBRIC_JUDGE_MODULE"])
++        module = importlib.util.module_from_spec(spec)
++        spec.loader.exec_module(module)
++        _JUDGE = module
++    return _JUDGE
++
++
++@register("rubric_judge")
++class RubricJudgeRewardManager(RewardManagerBase):
++    def __init__(self, config, tokenizer, compute_score=None, reward_router_address=None, reward_model_tokenizer=None):
++        super().__init__(config, tokenizer, compute_score)
++
++    async def run_single(self, data: DataProto) -> dict:
++        data = data[-1:]
++        item = data[0]
++        resp_ids = item.batch["responses"]
++        rlen = resp_ids.shape[-1]
++        vlen = int(item.batch["attention_mask"][-rlen:].sum())
++        resp = await self.loop.run_in_executor(
++            None, lambda: self.tokenizer.decode(resp_ids[:vlen], skip_special_tokens=True)
++        )
++
++        info = item.non_tensor_batch.get("extra_info", {}) or {}
++        rubrics = list(info.get("rubrics", []))
++        conv = info.get("conv_text", "")
++        crits = [r["criterion"] for r in rubrics]
++        points = [float(r["points"]) for r in rubrics]
++
++        graded = await self.loop.run_in_executor(None, lambda: _judge().grade_batch([(conv, resp, crits)]))
++        p = np.asarray(graded[0], dtype=np.float32)
++        u = np.asarray(_judge().util_from(points, p), dtype=np.float32)
++
++        m = min(len(u), RUBRIC_MAX)
++        rs = np.full(RUBRIC_MAX, 0.5, dtype=np.float32)
++        rs[:m] = u[:m]
++        rm = np.zeros(RUBRIC_MAX, dtype=np.float32)
++        rm[:m] = 1.0
++        rp = np.zeros(RUBRIC_MAX, dtype=np.float32)
++        rp[:m] = np.asarray(points, dtype=np.float32)[:m]
++        score = float(_judge().rubric_score(points, (p > 0.5).astype(float)))
++        return {
++            "reward_score": score,
++            "reward_extra_info": {"rubric_scores": rs, "rubric_mask": rm, "rubric_points": rp, "rubric_score": score},
++        }
+diff --git a/verl/trainer/ppo/core_algos.py b/verl/trainer/ppo/core_algos.py
+index 03f95609..754d8516 100644
+--- a/verl/trainer/ppo/core_algos.py
++++ b/verl/trainer/ppo/core_algos.py
+@@ -2506,3 +2506,203 @@ def compute_policy_loss_bypass_mode(
+     pg_metrics.update(rollout_metrics)
+ 
+     return pg_loss, pg_metrics
++
++
++
++# ---------------------------------------------------------------------------
++# Rubric advantage estimators (Heat-GRPO and the multi-reward baselines).
++# They read per-rubric judge outputs from non_tensor_batch:
++#   rubric_scores [N, M]  judge probability of meeting each rubric (negative rubrics flipped)
++#   rubric_mask   [N, M]  1 for real rubrics, 0 for padding
++#   rubric_points [N, M]  rubric weights from the benchmark
++# Without these fields they fall back to GRPO on the scalar reward.
++# ---------------------------------------------------------------------------
++_HEAT_MODULES = {}
++
++
++def _load_heat_module():
++    """Load heat_grpo/heat_advantage.py (env HEAT_ADV_MODULE) once per process."""
++    import importlib.util
++    import os
++
++    path = os.environ["HEAT_ADV_MODULE"]
++    if path not in _HEAT_MODULES:
++        spec = importlib.util.spec_from_file_location("heat_advantage", path)
++        module = importlib.util.module_from_spec(spec)
++        spec.loader.exec_module(module)
++        _HEAT_MODULES[path] = module
++    return _HEAT_MODULES[path]
++
++
++def _stack_field(non_tensor_batch, key):
++    value = non_tensor_batch.get(key, None)
++    if value is None:
++        return None
++    return np.asarray(np.stack(list(value)), dtype=np.float32)
++
++
++@register_adv_est("heat")
++def compute_heat_outcome_advantage(
++    token_level_rewards: torch.Tensor,
++    response_mask: torch.Tensor,
++    index: np.ndarray,
++    epsilon: float = 1e-6,
++    config: Optional[AlgoConfig] = None,
++    non_tensor_batch: Optional[dict] = None,
++    batch: Optional[dict] = None,
++    **kwargs,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Heat-GRPO: horizon-aware probit rubric score, normalised once per group."""
++    if non_tensor_batch is None or "rubric_scores" not in non_tensor_batch:
++        return compute_grpo_outcome_advantage(
++            token_level_rewards=token_level_rewards, response_mask=response_mask, index=index, epsilon=epsilon,
++            config=config,
++        )
++    module = _load_heat_module()
++    rs = _stack_field(non_tensor_batch, "rubric_scores")
++    adv, _ = module.compute_rubric_outcome_advantage(
++        torch.as_tensor(np.nan_to_num(rs, nan=0.5), dtype=torch.float32),
++        response_mask.detach().cpu().float(),
++        index,
++        mask=_stack_field(non_tensor_batch, "rubric_mask"),
++        points=_stack_field(non_tensor_batch, "rubric_points"),
++    )
++    adv = adv.to(token_level_rewards.device) * response_mask
++    return adv, adv
++
++
++def _rubric_channels(non_tensor_batch, response_mask, index, device, epsilon):
++    """GRPO-normalise every rubric channel separately. Returns per-channel advantages and their response sums."""
++    import os
++
++    rs = np.asarray(non_tensor_batch["rubric_scores"], dtype=np.float32)
++    # The official GDPO / GD2PO criteria are rule-based and return 0/1, so by default the
++    # judge probability is binarised to give the baselines the same information.
++    if os.environ.get("RUBRIC_BINARIZE", "1") == "1":
++        rs = (rs > 0.5).astype(np.float32)
++    rm = non_tensor_batch.get("rubric_mask", None)
++    rm = (np.asarray(rm, dtype=np.float32) > 0.5) if rm is not None else np.ones_like(rs, dtype=bool)
++    n, m = rs.shape
++    eos = (response_mask.sum(dim=-1).long() - 1).clamp(min=0)
++    per_norm = []
++    for k in range(m):
++        col = np.where(rm[:, k], rs[:, k], 0.0)
++        tok = torch.zeros_like(response_mask, dtype=torch.float32)
++        tok[torch.arange(n, device=device), eos] = torch.as_tensor(col, dtype=torch.float32, device=device)
++        nk, _ = compute_grpo_outcome_advantage(
++            token_level_rewards=tok, response_mask=response_mask, index=index, epsilon=epsilon
++        )
++        vm = torch.as_tensor(rm[:, k].astype(np.float32), device=device).unsqueeze(-1)
++        per_norm.append(nk * vm)
++    roll = torch.stack([(nk * response_mask).sum(dim=-1) for nk in per_norm], 0)
++    return per_norm, roll
++
++
++def _gd2po_conflict_filter(per_norm, roll, index, response_mask, device):
++    """GD2PO conflict filter: drop responses whose channel advantages disagree in sign and nearly cancel,
++    and scale every group by the fraction of responses it keeps."""
++    sign_eps, ratio_eps, thr = 1e-8, 1e-8, 0.2
++    conflict = (roll > sign_eps).any(dim=0) & (roll < -sign_eps).any(dim=0)
++    ratio = roll.sum(dim=0) / (roll.abs().sum(dim=0) + ratio_eps)
++    keep = ~(conflict & (ratio.abs() < thr))
++    keep_f = keep.to(torch.float32)
++    group_keep = torch.zeros_like(keep_f)
++    for gid in np.unique(index):
++        gm = torch.as_tensor(index == gid, device=device, dtype=torch.bool)
++        gs = int(gm.sum().item())
++        if gs:
++            group_keep[gm] = keep_f[gm].sum() / float(gs)
++    new_adv = torch.stack(per_norm, 0).sum(0) * group_keep.unsqueeze(-1)
++    new_adv = new_adv * keep_f.unsqueeze(-1) * response_mask
++    wmask = keep_f.unsqueeze(-1) * response_mask
++    return new_adv, wmask
++
++
++def _group_renorm(new_adv, mask, index):
++    """Z-score the per-response advantage within each group (replaces batch whitening)."""
++    denom = mask.sum(dim=-1).clamp(min=1.0)
++    s = (new_adv * mask).sum(dim=-1) / denom
++    idx = np.asarray(index)
++    out = torch.zeros_like(s)
++    for u in np.unique(idx):
++        sel = torch.as_tensor(np.where(idx == u)[0], device=new_adv.device, dtype=torch.long)
++        v = s[sel]
++        if v.numel() < 2:
++            continue
++        sd = v.std(unbiased=True)
++        if float(sd) < 1e-9:
++            continue
++        out[sel] = (v - v.mean()) / sd
++    return out.unsqueeze(-1) * mask
++
++
++def _no_rubrics(non_tensor_batch):
++    return non_tensor_batch is None or "rubric_scores" not in non_tensor_batch
++
++
++@register_adv_est("rubric_gdpo")
++def compute_rubric_gdpo_outcome_advantage(
++    token_level_rewards, response_mask, index, epsilon: float = 1e-6, config=None, non_tensor_batch=None,
++    batch=None, **kwargs,
++):
++    """GDPO with one channel per rubric: per-channel GRPO normalisation, sum, batch whitening."""
++    if _no_rubrics(non_tensor_batch):
++        return compute_grpo_outcome_advantage(
++            token_level_rewards=token_level_rewards, response_mask=response_mask, index=index, epsilon=epsilon,
++            config=config,
++        )
++    per_norm, _ = _rubric_channels(non_tensor_batch, response_mask, index, token_level_rewards.device, epsilon)
++    new_adv = torch.stack(per_norm, 0).sum(0)
++    adv = verl_F.masked_whiten(new_adv, response_mask) * response_mask
++    return adv, adv
++
++
++@register_adv_est("rubric_gd2po")
++def compute_rubric_gd2po_outcome_advantage(
++    token_level_rewards, response_mask, index, epsilon: float = 1e-6, config=None, non_tensor_batch=None,
++    batch=None, **kwargs,
++):
++    """GD2PO with one channel per rubric: GDPO plus the ratio-conflict filter and group keep ratio."""
++    if _no_rubrics(non_tensor_batch):
++        return compute_grpo_outcome_advantage(
++            token_level_rewards=token_level_rewards, response_mask=response_mask, index=index, epsilon=epsilon,
++            config=config,
++        )
++    dev = token_level_rewards.device
++    per_norm, roll = _rubric_channels(non_tensor_batch, response_mask, index, dev, epsilon)
++    new_adv, wmask = _gd2po_conflict_filter(per_norm, roll, index, response_mask, dev)
++    adv = verl_F.masked_whiten(new_adv, wmask) * wmask if wmask.sum() > 0 else torch.zeros_like(new_adv)
++    return adv, adv
++
++
++@register_adv_est("rubric_gdpo_renorm")
++def compute_rubric_gdpo_renorm_outcome_advantage(
++    token_level_rewards, response_mask, index, epsilon: float = 1e-6, config=None, non_tensor_batch=None,
++    batch=None, **kwargs,
++):
++    """Control: GDPO with batch whitening replaced by one per-group normalisation."""
++    if _no_rubrics(non_tensor_batch):
++        return compute_grpo_outcome_advantage(
++            token_level_rewards=token_level_rewards, response_mask=response_mask, index=index, epsilon=epsilon,
++            config=config,
++        )
++    per_norm, _ = _rubric_channels(non_tensor_batch, response_mask, index, token_level_rewards.device, epsilon)
++    new_adv = torch.stack(per_norm, 0).sum(0)
++    adv = _group_renorm(new_adv, response_mask, index)
++    return adv, adv
++
++
++@register_adv_est("rubric_gd2po_renorm")
++def compute_rubric_gd2po_renorm_outcome_advantage(
++    token_level_rewards, response_mask, index, epsilon: float = 1e-6, config=None, non_tensor_batch=None,
++    batch=None, **kwargs,
++):
++    """Control: GD2PO with batch whitening replaced by one per-group normalisation."""
++    adv, _ = compute_rubric_gd2po_outcome_advantage(
++        token_level_rewards, response_mask, index, epsilon=epsilon, config=config,
++        non_tensor_batch=non_tensor_batch, batch=batch, **kwargs,
++    )
++    if _no_rubrics(non_tensor_batch):
++        return adv, adv
++    adv = _group_renorm(adv, response_mask, index)
++    return adv, adv
+diff --git a/verl/trainer/ppo/ray_trainer.py b/verl/trainer/ppo/ray_trainer.py
+index 7fc30e61..a2919948 100644
+--- a/verl/trainer/ppo/ray_trainer.py
++++ b/verl/trainer/ppo/ray_trainer.py
+@@ -258,7 +258,8 @@ def compute_advantage(
+         if "reward_baselines" in data.batch:  # optional
+             adv_kwargs["reward_baselines"] = data.batch["reward_baselines"]
+         # GDPO: pass raw data for per-dimension reward extraction
+-        if adv_estimator in (AdvantageEstimator.GDPO, "gdpo"):
++        if adv_estimator in (AdvantageEstimator.GDPO, "gdpo", "heat", "rubric_gdpo", "rubric_gd2po",
++                             "rubric_gdpo_renorm", "rubric_gd2po_renorm"):
+             adv_kwargs["non_tensor_batch"] = data.non_tensor_batch
+             adv_kwargs["batch"] = data.batch
+         # Add sum_pi_squared for Optimal Token Baseline
+diff --git a/verl/trainer/ppo/v1/trainer_base.py b/verl/trainer/ppo/v1/trainer_base.py
+index f754e048..87c08921 100644
+--- a/verl/trainer/ppo/v1/trainer_base.py
++++ b/verl/trainer/ppo/v1/trainer_base.py
+@@ -1520,6 +1520,19 @@ class PPOTrainer(ABC):
+         data.batch["token_level_scores"] = data.batch["rm_scores"]
+         data.non_tensor_batch["uid"] = np.array(data.batch.pop("uid").tolist(), dtype=object)
+ 
++        # Rubric fields written by the rubric_judge reward manager live in
++        # extra_fields["reward_extra_info"]; copy them to non_tensor_batch for the rubric estimators.
++        extra = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=["extra_fields"])
++        extra = extra["extra_fields"]
++        extra = extra.tolist() if hasattr(extra, "tolist") else list(extra)
++        infos = [(e or {}).get("reward_extra_info", {}) or {} for e in extra]
++        for key in ("rubric_scores", "rubric_mask", "rubric_points"):
++            rows = [np.asarray(info.get(key, []), dtype=np.float32) for info in infos]
++            if rows and all(r.size > 0 for r in rows):
++                data.non_tensor_batch[key] = np.stack(rows)
++        # Heat-GRPO reads the training step from the environment (correct across resumes).
++        os.environ["HEAT_GLOBAL_STEP"] = str(self.global_steps)
++
+         # 1. apply kl penalty to rewards
+         if self.config.algorithm.use_kl_in_reward:
+             data, kl_metrics = apply_kl_penalty(
+diff --git a/verl/utils/distributed.py b/verl/utils/distributed.py
+index 0eaa7f81..3b9efa61 100644
+--- a/verl/utils/distributed.py
++++ b/verl/utils/distributed.py
+@@ -84,6 +84,8 @@ def initialize_global_process_group_ray(timeout_second=None, backend=None):
+ 
+     import torch.distributed
+ 
++    if timeout_second is None and os.environ.get("VERL_PG_TIMEOUT"):
++        timeout_second = int(os.environ["VERL_PG_TIMEOUT"])
+     timeout = timedelta(seconds=timeout_second) if timeout_second is not None else None
+     backend = backend or f"cpu:gloo,{get_device_name()}:{get_nccl_backend()}"
+     if not torch.distributed.is_initialized():
+diff --git a/verl/utils/tokenizer/chat_template.py b/verl/utils/tokenizer/chat_template.py
+index 5dc48d23..c177d7b0 100644
+--- a/verl/utils/tokenizer/chat_template.py
++++ b/verl/utils/tokenizer/chat_template.py
+@@ -21,6 +21,13 @@ def initialize_system_prompt(tokenizer, **apply_chat_template_kwargs) -> list[in
+     Returns:
+         List of token IDs for the system prompt, or empty list if not supported
+     """
++    try:
++        return _probe_system_prompt(tokenizer, **apply_chat_template_kwargs)
++    except Exception:
++        return []
++
++
++def _probe_system_prompt(tokenizer, **apply_chat_template_kwargs) -> list[int]:
+     token1 = normalize_token_ids(
+         tokenizer.apply_chat_template(
+             [{"role": "user", "content": ""}], add_generation_prompt=False, tokenize=True, **apply_chat_template_kwargs
+diff --git a/verl/workers/rollout/vllm_rollout/utils.py b/verl/workers/rollout/vllm_rollout/utils.py
+index 07718802..d7c02155 100644
+--- a/verl/workers/rollout/vllm_rollout/utils.py
++++ b/verl/workers/rollout/vllm_rollout/utils.py
+@@ -402,7 +402,8 @@ class vLLMColocateWorkerExtension:
+         local_rank = _resolve_vllm_weight_sync_local_rank(self.local_rank, parallel_config)
+         trainer_rank_base = os.environ.get("VERL_ZMQ_BASE_TRAINER_RANK")
+         trainer_rank = int(trainer_rank_base) + local_rank if trainer_rank_base is not None else local_rank
+-        return f"ipc:///tmp/rl-colocate-zmq-{job_id}-replica-{replica_rank}-rank-{trainer_rank}.sock"
++        job_tag = os.path.basename(os.environ.get("RAY_TMPDIR", "").rstrip("/")) or "x"
++        return f"ipc:///tmp/rl-colocate-zmq-{job_tag}-{job_id}-replica-{replica_rank}-rank-{trainer_rank}.sock"
+ 
+ 
+ class SuppressSignalInThread:
+diff --git a/verl/workers/rollout/vllm_rollout/vllm_rollout.py b/verl/workers/rollout/vllm_rollout/vllm_rollout.py
+index 4d99d93e..906ece04 100644
+--- a/verl/workers/rollout/vllm_rollout/vllm_rollout.py
++++ b/verl/workers/rollout/vllm_rollout/vllm_rollout.py
+@@ -193,7 +193,8 @@ class ServerAdapter(BaseRollout):
+         # stale socket file) cannot collide on the shared /tmp namespace.
+         local_rank = self.rollout_rank % local_world_size
+         job_id = ray.get_runtime_context().get_job_id()
+-        self.zmq_handle = f"ipc:///tmp/rl-colocate-zmq-{job_id}-replica-{self.replica_rank}-rank-{local_rank}.sock"
++        job_tag = os.path.basename(os.environ.get("RAY_TMPDIR", "").rstrip("/")) or "x"
++        self.zmq_handle = f"ipc:///tmp/rl-colocate-zmq-{job_tag}-{job_id}-replica-{self.replica_rank}-rank-{local_rank}.sock"
+ 
+         self.use_shm = not is_support_ipc()
+         if self.use_shm:
