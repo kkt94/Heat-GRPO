@@ -2,6 +2,8 @@
 
 Code for **Heat-GRPO**, a method for turning multi-rubric LLM-judge verdicts into GRPO training signals.
 
+**Paper:** [Heat-GRPO: Heat-Kernel Group Relative Policy Optimization for Multi-Rubric Reinforcement Learning](https://openreview.net/forum?id=mbKUWCsPd2) (ICLR 2027)
+
 When an LLM judge grades each response against many rubrics, the usual practice is to binarise every
 verdict and sum the passes. Heat-GRPO keeps the judge margin `m = log p(YES) − log p(NO)` of every
 rubric and scores a response by the probability that each rubric will be satisfied once the margin has
@@ -120,6 +122,18 @@ margin scales, e.g. for GLM-4-32B:
 ```bash
 vllm serve zai-org/GLM-4-32B-0414 --served-model-name judge --port 8013
 HEAT_SIGMA1=0.1010 ARM=heat POLICY=Qwen/Qwen3-1.7B DATASET=beavertails bash scripts/train.sh
+```
+
+## Citation
+
+```bibtex
+@inproceedings{kim2027heatgrpo,
+  title     = {Heat-GRPO: Heat-Kernel Group Relative Policy Optimization for Multi-Rubric Reinforcement Learning},
+  author    = {Kim, Keuntae and Lee, Beomseok and Kim, Hyunwoo and Choi, Yong Suk},
+  booktitle = {International Conference on Learning Representations},
+  year      = {2027},
+  url       = {https://openreview.net/forum?id=mbKUWCsPd2}
+}
 ```
 
 ## License
